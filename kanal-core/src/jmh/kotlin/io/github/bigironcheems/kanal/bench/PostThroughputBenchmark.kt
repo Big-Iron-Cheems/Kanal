@@ -8,10 +8,23 @@ import org.openjdk.jmh.infra.Blackhole
 import java.util.concurrent.TimeUnit
 
 /**
- * Measures `post` throughput as the number of registered handlers scales.
+ * Measures warm `post` cost on a single-event-type bus as the number of registered handlers scales.
  *
- * [handlerCount] is parameterised via [@Param][Param]; JMH runs a separate
- * fork for each value.
+ * - [busPost]: full bus dispatch of one event to [handlerCount] annotation-registered handlers.
+ * - [directHandlerLoop]: an **idealised floor**: the same handler objects called directly in a loop,
+ *   with no bus, no dispatch list, no invoker indirection. It is not an achievable target; the gap
+ *   between the two is the total cost of dispatch (cache lookup, list iteration, invoker call,
+ *   exception isolation) and shows how much of [busPost] is delivery machinery vs handler work.
+ *
+ * ### Handler work
+ * Each handler increments a counter **on its own instance**. Handlers therefore do not serialise
+ * through one shared memory location (a shared `event.count++` would form a dependent
+ * load-add-store chain across handlers and inflate per-handler cost), and the stores cannot be
+ * eliminated because the handler objects are reachable from the bus. The event is a single shared
+ * immutable instance, so no allocation is measured.
+ *
+ * Replaces the earlier `directCall` baseline, which only read a field (`bh.consume(event.count)`) and
+ * so reported ~0.8 ns for every handler count; it was not a baseline for dispatch.
  */
 @Suppress("unused")
 @State(Scope.Benchmark)
@@ -27,38 +40,39 @@ open class PostThroughputBenchmark {
     var handlerCount: Int = 0
 
     private lateinit var bus: EventBus
-    private val event = CountingEvent()
+    private lateinit var handlers: Array<CountingSubscriber>
+    private val event = PlainEvent()
 
     @Setup(Level.Trial)
     fun setup() {
+        handlers = Array(handlerCount) { CountingSubscriber() }
         bus = EventBus()
-        repeat(handlerCount) { bus.subscribe(CountingSubscriber()) }
-        // warm the dispatch path
-        bus.post(event)
+        for (handler in handlers) bus.subscribe(handler)
+        bus.post(event) // populate the dispatch cache so measurements are warm
     }
 
-    /** Baseline: direct method call with no bus indirection. */
-    @Benchmark
-    fun directCall(bh: Blackhole) {
-        bh.consume(event.count)
-    }
-
-    /** The real measurement: full bus dispatch to N handlers. */
+    /** Full bus dispatch to [handlerCount] handlers. */
     @Benchmark
     fun busPost(bh: Blackhole) {
-        bus.post(event)
-        bh.consume(event.count)
+        bh.consume(bus.post(event))
     }
 
-    class CountingEvent : Event {
-        var count = 0
+    /** Idealised floor: the same handlers invoked directly. See the class documentation. */
+    @Benchmark
+    fun directHandlerLoop() {
+        val handlers = handlers
+        for (handler in handlers) handler.on(event)
     }
+
+    class PlainEvent : Event
 
     class CountingSubscriber {
+        @JvmField
+        var hits = 0L
+
         @Subscribe
-        fun on(e: CountingEvent) {
-            // Perform a tiny amount of work so the handler body is not optimised away.
-            e.count++
+        fun on(e: PlainEvent) {
+            hits++
         }
     }
 }
