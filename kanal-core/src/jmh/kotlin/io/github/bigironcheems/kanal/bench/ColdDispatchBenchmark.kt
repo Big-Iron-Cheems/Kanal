@@ -8,20 +8,32 @@ import org.openjdk.jmh.infra.Blackhole
 import java.util.concurrent.TimeUnit
 
 /**
- * Measures the **cold** `post` cost; the one-time price paid on the first `post`
- * of a concrete event type that has never been seen by the bus before.
+ * Measures the cost of the **first** `post` of a concrete event type on a bus ("cold": the dispatch
+ * cache holds no entry for the type) against a **repeat** `post` on a bus whose cache is already
+ * populated ("warm"), in the same harness.
  *
- * This triggers [SimpleEventBus.buildDispatchList]: a BFS over the event's supertype
- * hierarchy, a merge of all matching listener lists, and a sort by priority. The
- * result is then cached in `dispatchCache` so subsequent posts pay only a
- * [java.util.concurrent.ConcurrentHashMap] lookup.
+ * A cold post additionally resolves the dispatch list: the supertype walk, the merge of the matching
+ * listener lists, the priority sort, and the insert into `dispatchCache`. The difference between the
+ * two [cacheState] values is therefore the cost of dispatch-cache resolution and the cache-miss path.
  *
- * Two scenarios:
- * - [coldPostExact]    ; handler on the exact type; BFS finds 1 type.
- * - [coldPostSupertype]; handler on a superclass; BFS finds 2 types (concrete + super).
+ * ### What is and is not measured
+ * - Bus construction and subscription are **not** measured. [BATCH] fresh buses (one handler each) are
+ *   built in an invocation-level setup; the timed region is only `post` on each of them.
+ * - The handler is a no-op, so handler cost is identical across both states and cancels in the difference.
+ * - Each bus is posted to once per invocation, so every measured post is cold (or, for `WARM`, a
+ *   cache hit on a list populated by an untimed priming post in the same setup).
+ * - Both states touch [BATCH] distinct buses, so CPU-cache locality effects apply to both; the `WARM`
+ *   row is "cached dispatch list across many buses", not the single-bus steady state
+ *   (see `PostThroughputBenchmark` for that).
  *
- * The bus is recreated each iteration so the cache is always empty at the start of
- * each measurement call.
+ * ### Why invocation-level setup is acceptable here
+ * `Level.Invocation` is normally discouraged because JMH timestamps around every invocation. One
+ * invocation here performs [BATCH] posts (`@OperationsPerInvocation`), so that overhead is amortised
+ * below the measurement noise. The cost is untimed allocation pressure from building the buses, which
+ * can add GC noise to the timed region; check with `-prof gc` when comparing results.
+ *
+ * Replaces the earlier version, which rebuilt the bus and re-subscribed inside the benchmark method and
+ * so included construction, `subscribe`, and `LambdaMetafactory`-invoker lookup in the reported time.
  */
 @Suppress("unused")
 @State(Scope.Thread)
@@ -30,51 +42,63 @@ import java.util.concurrent.TimeUnit
 @Fork(value = 1, warmups = 1)
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
+@OperationsPerInvocation(ColdDispatchBenchmark.BATCH)
 open class ColdDispatchBenchmark {
+
+    companion object {
+        const val BATCH = 1024
+    }
 
     // Event hierarchy
 
     open class BaseEvent : Event
     class ConcreteEvent : BaseEvent()
 
-    // State rebuilt per iteration
+    enum class CacheState {
+        /** First post on a fresh bus: the dispatch list must be resolved and cached. */
+        COLD,
 
-    private lateinit var busExact: EventBus
-    private lateinit var busSuper: EventBus
+        /** Repeat post: the dispatch list was cached by an untimed priming post. */
+        WARM
+    }
 
-    private val exactEvent = ConcreteEvent()
-    private val supertypeEvent = ConcreteEvent()
+    enum class HandlerType {
+        /** Handler declared on the concrete event type (supertype walk finds 1 listening type). */
+        EXACT,
 
-    @Setup(Level.Iteration)
+        /** Handler declared on a superclass (walk finds the concrete type, then the listening supertype). */
+        SUPERTYPE
+    }
+
+    @Param("COLD", "WARM")
+    var cacheState: CacheState = CacheState.COLD
+
+    @Param("EXACT", "SUPERTYPE")
+    var handlerType: HandlerType = HandlerType.EXACT
+
+    private val event = ConcreteEvent()
+    private lateinit var buses: Array<EventBus>
+
+    @Setup(Level.Invocation)
     fun setup() {
-        busExact = EventBus()
-        busExact.subscribe(ExactSub())
-
-        busSuper = EventBus()
-        busSuper.subscribe(SuperSub())
+        buses = Array(BATCH) {
+            EventBus().also { bus ->
+                when (handlerType) {
+                    HandlerType.EXACT -> bus.subscribe(ExactSub())
+                    HandlerType.SUPERTYPE -> bus.subscribe(SuperSub())
+                }
+            }
+        }
+        if (cacheState == CacheState.WARM) {
+            for (bus in buses) bus.post(event) // untimed priming post populates dispatchCache
+        }
     }
 
-    /**
-     * Cold post; handler registered on the exact concrete type.
-     * `dispatchCache` is empty; BFS finds 1 matching type.
-     */
+    /** One `post` per prepared bus; reported per post. */
     @Benchmark
-    fun coldPostExact(bh: Blackhole) {
-        busExact.post(exactEvent)
-        bh.consume(exactEvent)
-        // Recreate bus so next call is cold again.
-        busExact = EventBus().also { it.subscribe(ExactSub()) }
-    }
-
-    /**
-     * Cold post; handler registered on a superclass.
-     * `dispatchCache` is empty; BFS finds 2 types (ConcreteEvent + BaseEvent).
-     */
-    @Benchmark
-    fun coldPostSupertype(bh: Blackhole) {
-        busSuper.post(supertypeEvent)
-        bh.consume(supertypeEvent)
-        busSuper = EventBus().also { it.subscribe(SuperSub()) }
+    fun post(bh: Blackhole) {
+        val buses = buses
+        for (i in 0 until BATCH) bh.consume(buses[i].post(event))
     }
 
     // Subscribers
@@ -82,14 +106,14 @@ open class ColdDispatchBenchmark {
     class ExactSub {
         @Subscribe
         fun on(e: ConcreteEvent) {
-            // No-op; we just want to measure the cost of dispatching to the handler, not its execution.
+            // No-op: only dispatch cost is of interest, not handler execution.
         }
     }
 
     class SuperSub {
         @Subscribe
         fun on(e: BaseEvent) {
-            // No-op; we just want to measure the cost of dispatching to the handler, not its execution.
+            // No-op: only dispatch cost is of interest, not handler execution.
         }
     }
 }
