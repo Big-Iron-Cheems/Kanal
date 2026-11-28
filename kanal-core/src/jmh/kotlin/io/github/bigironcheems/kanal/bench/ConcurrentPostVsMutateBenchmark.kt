@@ -20,15 +20,22 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * Two scenarios, selected via [disjointTypes]:
  * - `true`  (disjoint) - posters post [TypeA]; mutators subscribe/unsubscribe [TypeB].
- *   Isolates whether unrelated-type mutation still contends with posting. Under the
- *   current single global `lock` plus global `dispatchCache.clear()`, it should.
+ *   Isolates whether unrelated-type mutation still disturbs posting. Mutations still take the
+ *   single global `lock`, but `dispatchCache` invalidation is scoped to entries whose supertype
+ *   closure contains the mutated type, so the posted type's cached dispatch list is not evicted.
+ *   Remaining interference comes from the mutator's lock acquisition, allocation and CPU use,
+ *   not from cache rebuilds.
  * - `false` (same-type) - posters and mutators both operate on [TypeA]. The realistic
  *   worst case: every mutation invalidates the exact cache entry posters are reading,
  *   forcing a cold dispatch-list rebuild on the next post of that type.
  *
- * Compare [postThroughput] against the single-threaded [PostThroughputBenchmark] to
- * isolate the contention delta from raw dispatch cost, and [mutateThroughput] against
- * [SubscribeUnsubscribeBenchmark] likewise.
+ * ### Reading the results
+ * JMH reports a group's primary score as the **sum** over all of its methods, so the `contended`
+ * primary score adds mutator operations to poster operations. Compare the per-method secondary
+ * results instead: `contended:postThroughput` against `uncontended:postUncontended` for the effect of
+ * mutation on posting. Both groups are 4 poster threads, but `contended` runs 5 threads in total
+ * (4 posters + 1 mutator); on a machine with fewer than 5 hardware threads the comparison is partly
+ * oversubscription, so record the core count with the results.
  *
  * Thread split is 4 posters : 1 mutator, reflecting the read-heavy workload the current
  * design targets (see `design.typ`, "Why CopyOnWriteArrayList"). If results are
@@ -90,8 +97,8 @@ open class ConcurrentPostVsMutateBenchmark {
     /**
      * Mutator thread: repeatedly subscribes then unsubscribes a fresh handler instance
      * on [TypeA] (same-type scenario) or [TypeB] (disjoint scenario), per [disjointTypes].
-     * Each iteration invalidates `dispatchCache` twice (subscribe + unsubscribe),
-     * contending for `lock` against the concurrent posting threads above. Net handler
+     * Each iteration invalidates the affected `dispatchCache` entries twice (subscribe +
+     * unsubscribe) while holding `lock`, which posting threads never take. Net handler
      * count returns to the seeded baseline after each iteration; the identity-registration
      * maps do not grow unboundedly across iterations.
      */
