@@ -8,23 +8,31 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.openjdk.jmh.annotations.*
 import org.openjdk.jmh.infra.Blackhole
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /**
- * Compares dispatch latency across the three posting APIs:
- * - [syncPost]: plain synchronous `post` - baseline with no coroutine overhead.
- * - [suspendPostDefault]: `postSuspend` on [Dispatchers.Default] - measures context switch cost.
- * - [suspendPostUnconfined]: `postSuspend` on [Dispatchers.Unconfined] - measures pure suspend overhead
- *   without a dispatcher hop; closest to `post` in terms of threading.
- * - [asyncPost]: `postAsync` with a virtual-thread executor - measures CompletableFuture overhead
- *   as a reference point for the async path.
+ * Compares per-post cost across the posting APIs, at [handlerCount] handlers:
  *
- * All coroutine benchmarks block via [runBlocking] to produce a synchronous measurement.
- * The numbers therefore reflect end-to-end latency from the calling thread's perspective,
- * including the [runBlocking] bridge cost.
+ * - [syncPost]: plain synchronous `post`; baseline with no coroutine machinery.
+ * - [suspendPostCallerContext]: `postSuspend` with the default (caller) context; the common usage.
+ *   No dispatcher change, so no thread hop.
+ * - [suspendPostUnconfined]: `postSuspend` on [Dispatchers.Unconfined]; switches dispatcher but runs
+ *   inline on the calling thread.
+ * - [suspendPostDefault]: `postSuspend` on [Dispatchers.Default]; includes the hop to the default
+ *   pool and the resume back on the caller's event loop.
+ * - [asyncPost]: `postAsync` on a virtual-thread executor, joined; reference for the async path.
  *
- * [handlerCount] is parameterised to show how each API scales with handler count.
+ * ### Why the suspend variants run in batches
+ * `postSuspend` can only be called from a coroutine, and the JMH thread is not one. The earlier version
+ * wrapped **every** call in its own `runBlocking`, so each reported number included creating and
+ * tearing down an event loop. Now each invocation enters one `runBlocking` and performs [BATCH]
+ * `postSuspend` calls inside it (`@OperationsPerInvocation`), so the bridge cost is amortised to
+ * `1/BATCH` of one event loop and the result is per `postSuspend`.
+ *
+ * Handlers increment a counter on their own instance and the event is a single shared immutable
+ * instance, so no allocation or shared-field serialisation is measured.
  */
 @Suppress("unused")
 @State(Scope.Benchmark)
@@ -32,20 +40,27 @@ import java.util.concurrent.TimeUnit
 @Measurement(iterations = 4, time = 2, timeUnit = TimeUnit.SECONDS)
 @Fork(value = 1, warmups = 1)
 @BenchmarkMode(Mode.AverageTime)
-@OutputTimeUnit(TimeUnit.MICROSECONDS)
+@OutputTimeUnit(TimeUnit.NANOSECONDS)
 open class PostSuspendBenchmark {
+
+    companion object {
+        /** `postSuspend` calls per invocation, per `runBlocking`. */
+        const val BATCH = 128
+    }
 
     @Param("1", "4", "16")
     var handlerCount: Int = 0
 
     private lateinit var bus: EventBus
     private lateinit var asyncBus: EventBus
+    private lateinit var asyncExecutor: ExecutorService
     private val event = BenchEvent()
 
     @Setup(Level.Trial)
     fun setup() {
         bus = EventBus()
-        asyncBus = EventBus(Executors.newVirtualThreadPerTaskExecutor())
+        asyncExecutor = Executors.newVirtualThreadPerTaskExecutor()
+        asyncBus = EventBus(asyncExecutor)
         repeat(handlerCount) {
             bus.subscribe(CountingSub())
             asyncBus.subscribe(CountingSub())
@@ -56,51 +71,53 @@ open class PostSuspendBenchmark {
         asyncBus.postAsync(event).join()
     }
 
+    @TearDown(Level.Trial)
+    fun teardown() {
+        asyncExecutor.shutdown()
+    }
+
     /** Baseline: plain synchronous post, no coroutines. */
     @Benchmark
-    fun syncPost(bh: Blackhole): BenchEvent {
+    fun syncPost(bh: Blackhole) {
         bh.consume(bus.post(event))
-        return event
     }
 
-    /**
-     * `postSuspend` on [Dispatchers.Default] - includes a thread hop to the
-     * default dispatcher pool and back via [runBlocking].
-     */
+    /** `postSuspend` with the caller's context: no dispatcher change, no thread hop. */
     @Benchmark
-    fun suspendPostDefault(bh: Blackhole): BenchEvent {
-        bh.consume(runBlocking { bus.postSuspend(event, Dispatchers.Default) })
-        return event
+    @OperationsPerInvocation(BATCH)
+    fun suspendPostCallerContext(bh: Blackhole) = runBlocking {
+        repeat(BATCH) { bh.consume(bus.postSuspend(event)) }
     }
 
-    /**
-     * `postSuspend` on [Dispatchers.Unconfined] - no thread hop; runs on the
-     * calling thread. Delta vs [syncPost] isolates pure coroutine machinery cost.
-     */
+    /** `postSuspend` on [Dispatchers.Unconfined]: dispatcher switch, but inline on the calling thread. */
     @Benchmark
-    fun suspendPostUnconfined(bh: Blackhole): BenchEvent {
-        bh.consume(runBlocking { bus.postSuspend(event, Dispatchers.Unconfined) })
-        return event
+    @OperationsPerInvocation(BATCH)
+    fun suspendPostUnconfined(bh: Blackhole) = runBlocking {
+        repeat(BATCH) { bh.consume(bus.postSuspend(event, Dispatchers.Unconfined)) }
     }
 
-    /**
-     * `postAsync` with a virtual-thread executor - reference point for the
-     * existing async path. Blocks via [java.util.concurrent.CompletableFuture.join].
-     */
+    /** `postSuspend` on [Dispatchers.Default]: hop to the default pool and back to the caller's loop. */
     @Benchmark
-    fun asyncPost(bh: Blackhole): BenchEvent {
+    @OperationsPerInvocation(BATCH)
+    fun suspendPostDefault(bh: Blackhole) = runBlocking {
+        repeat(BATCH) { bh.consume(bus.postSuspend(event, Dispatchers.Default)) }
+    }
+
+    /** `postAsync` on a virtual-thread executor, blocked on with `join()`; reference for the async path. */
+    @Benchmark
+    fun asyncPost(bh: Blackhole) {
         bh.consume(asyncBus.postAsync(event).join())
-        return event
     }
 
-    class BenchEvent : Event {
-        var count = 0
-    }
+    class BenchEvent : Event
 
     class CountingSub {
+        @JvmField
+        var hits = 0L
+
         @Subscribe
         fun on(e: BenchEvent) {
-            e.count++
+            hits++
         }
     }
 }
