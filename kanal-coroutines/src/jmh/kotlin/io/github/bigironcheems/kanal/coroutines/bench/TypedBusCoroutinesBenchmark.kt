@@ -3,10 +3,12 @@ package io.github.bigironcheems.kanal.coroutines.bench
 import io.github.bigironcheems.kanal.Event
 import io.github.bigironcheems.kanal.EventBus
 import io.github.bigironcheems.kanal.TypedEventBus
+import io.github.bigironcheems.kanal.isListening
 import io.github.bigironcheems.kanal.coroutines.*
 import io.github.bigironcheems.kanal.typed
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
 import org.openjdk.jmh.annotations.*
 import org.openjdk.jmh.infra.Blackhole
 import java.util.concurrent.Executors
@@ -14,15 +16,33 @@ import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * Measures the overhead of the [TypedEventBus] adapter layer with coroutines extensions.
+ * Compares the raw [EventBus] against the [TypedEventBus] adapter for the coroutines extensions.
  *
- * Each raw/typed pair uses the same underlying bus where possible - the only
- * difference is whether the call goes through the typed adapter wrapper.
- * Any delta isolates pure adapter delegation cost, expected to be negligible.
+ * Each raw/typed pair runs the same operation on identical, separate buses; in the typed variant the
+ * calls in the **measured path** go through the adapter. Any delta is the adapter's delegation cost.
  *
- * Flow benchmarks use the [Thread.sleep] barrier pattern from [AsFlowBenchmark]
- * to guarantee the collector is active before posting.
- * nextEvent benchmarks use [CompletableDeferred] as a readiness barrier.
+ * ### Flow and suspend-handler pairs (`*FlowDelivery`, `*SuspendHandlerDelivery`)
+ * Each invocation posts [BATCH] events through the bus under test and then waits until the
+ * consumer (flow collector, or the coroutines launched by `suspendHandler`) has observed all of them
+ * ([DeliveryCounter]); the result is per event. This measures post **plus** hand-off to the consumer
+ * and its execution, and it
+ * - never lets a backlog build up (a producer posting at nanosecond rate against a coroutine consumer
+ *   would otherwise fill the flow's bounded buffer and silently drop events, or queue unbounded
+ *   coroutines on the handler's executor);
+ * - fails loudly if an event is dropped (the wait times out) instead of reporting a number for a
+ *   different workload;
+ * - stays within the default flow buffer ([BATCH] < 64).
+ *
+ * Because the consumer hand-off dominates, the adapter's cost is expected to be far below the
+ * resolution of these benchmarks. The typed-adapter `post` itself is measured in isolation by
+ * `TypedEventBusBenchmark` in `kanal-core`.
+ *
+ * The earlier versions of these pairs posted the typed variants through the **underlying** bus, so the
+ * adapter was only touched during untimed setup and both variants measured the same operation.
+ *
+ * ### nextEvent pairs
+ * Unchanged here; they already post through the typed bus. They are dominated by per-operation
+ * `runBlocking` and are reworked together with `NextEventBenchmark`.
  */
 @Suppress("unused")
 @State(Scope.Benchmark)
@@ -32,6 +52,11 @@ import kotlin.time.Duration.Companion.seconds
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MICROSECONDS)
 open class TypedBusCoroutinesBenchmark {
+
+    companion object {
+        /** Events per invocation for the flow and suspend-handler pairs; below the default flow buffer (64). */
+        const val BATCH = 32
+    }
 
     sealed interface DomainEvent : Event
     class PacketEvent(val value: Int = 1) : DomainEvent
@@ -55,6 +80,11 @@ open class TypedBusCoroutinesBenchmark {
     private lateinit var typedFlowBus: TypedEventBus<DomainEvent>
     private lateinit var flowScope: CoroutineScope
 
+    private lateinit var rawHandlerCounter: DeliveryCounter
+    private lateinit var typedHandlerCounter: DeliveryCounter
+    private lateinit var rawFlowCounter: DeliveryCounter
+    private lateinit var typedFlowCounter: DeliveryCounter
+
     private val event = PacketEvent()
 
     @Setup(Level.Trial)
@@ -67,18 +97,24 @@ open class TypedBusCoroutinesBenchmark {
         typedHandlerUnderlying = EventBus()
         typedHandlerBus = typedHandlerUnderlying.typed()
 
+        rawHandlerCounter = DeliveryCounter()
+        typedHandlerCounter = DeliveryCounter()
+
         rawHandlerBus.suspendHandler<PacketEvent>(
             behaviour = SuspendHandlerBehaviour.Parallel,
             scope = scope
-        ) { }
+        ) { rawHandlerCounter.onDelivered() }
 
         typedHandlerBus.suspendHandler<PacketEvent>(
             behaviour = SuspendHandlerBehaviour.Parallel,
             scope = scope
-        ) { }
+        ) { typedHandlerCounter.onDelivered() }
 
+        // Prime both paths and wait for the primed events, so counters start in sync.
         rawHandlerBus.post(event)
-        typedHandlerUnderlying.post(event)
+        rawHandlerCounter.awaitMore(1)
+        typedHandlerBus.post(event)
+        typedHandlerCounter.awaitMore(1)
     }
 
     @Setup(Level.Iteration)
@@ -91,10 +127,19 @@ open class TypedBusCoroutinesBenchmark {
         typedFlowUnderlying = EventBus()
         typedFlowBus = typedFlowUnderlying.typed()
 
+        rawFlowCounter = DeliveryCounter()
+        typedFlowCounter = DeliveryCounter()
+
         flowScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
-        rawFlowBus.asFlow<PacketEvent>().launchIn(flowScope)
-        typedFlowBus.asFlow<PacketEvent>().launchIn(flowScope)
-        Thread.sleep(50)
+        rawFlowBus.asFlow<PacketEvent>().onEach { rawFlowCounter.onDelivered() }.launchIn(flowScope)
+        typedFlowBus.asFlow<PacketEvent>().onEach { typedFlowCounter.onDelivered() }.launchIn(flowScope)
+
+        // asFlow registers its handler inside the collector coroutine: wait until both are registered.
+        val deadline = System.nanoTime() + 5_000_000_000L
+        while (!(rawFlowBus.isListening<PacketEvent>() && typedFlowUnderlying.isListening<PacketEvent>())) {
+            check(System.nanoTime() < deadline) { "flow collectors did not register in time" }
+            Thread.onSpinWait()
+        }
     }
 
     @TearDown(Level.Iteration)
@@ -108,18 +153,22 @@ open class TypedBusCoroutinesBenchmark {
         executor.shutdown()
     }
 
-    // - asFlow post throughput (collector already active)
+    // - asFlow delivery (collector already active); per event, batch posted then fully observed
 
     @Benchmark
-    fun rawPostToActiveFlow(bh: Blackhole): PacketEvent {
-        bh.consume(rawFlowBus.post(event))
-        return event
+    @OperationsPerInvocation(BATCH)
+    @OutputTimeUnit(TimeUnit.NANOSECONDS)
+    fun rawFlowDelivery(bh: Blackhole) {
+        repeat(BATCH) { bh.consume(rawFlowBus.post(event)) }
+        rawFlowCounter.awaitMore(BATCH)
     }
 
     @Benchmark
-    fun typedPostToActiveFlow(bh: Blackhole): PacketEvent {
-        bh.consume(typedFlowUnderlying.post(event))
-        return event
+    @OperationsPerInvocation(BATCH)
+    @OutputTimeUnit(TimeUnit.NANOSECONDS)
+    fun typedFlowDelivery(bh: Blackhole) {
+        repeat(BATCH) { bh.consume(typedFlowBus.post(event)) }
+        typedFlowCounter.awaitMore(BATCH)
     }
 
     // - nextEvent (CompletableDeferred barrier)
@@ -174,17 +223,21 @@ open class TypedBusCoroutinesBenchmark {
         bh.consume(deferred.await())
     }
 
-    // - suspendHandler dispatch throughput
+    // - suspendHandler delivery; per event, batch posted then every launched handler completed
 
     @Benchmark
-    fun rawSuspendHandler(bh: Blackhole): PacketEvent {
-        bh.consume(rawHandlerBus.post(event))
-        return event
+    @OperationsPerInvocation(BATCH)
+    @OutputTimeUnit(TimeUnit.NANOSECONDS)
+    fun rawSuspendHandlerDelivery(bh: Blackhole) {
+        repeat(BATCH) { bh.consume(rawHandlerBus.post(event)) }
+        rawHandlerCounter.awaitMore(BATCH)
     }
 
     @Benchmark
-    fun typedSuspendHandler(bh: Blackhole): PacketEvent {
-        bh.consume(typedHandlerUnderlying.post(event))
-        return event
+    @OperationsPerInvocation(BATCH)
+    @OutputTimeUnit(TimeUnit.NANOSECONDS)
+    fun typedSuspendHandlerDelivery(bh: Blackhole) {
+        repeat(BATCH) { bh.consume(typedHandlerBus.post(event)) }
+        typedHandlerCounter.awaitMore(BATCH)
     }
 }
