@@ -13,6 +13,11 @@ import java.util.concurrent.TimeUnit
  * Compares dispatch cost for cancellable events:
  * - [postNotCancelled]; all N handlers run.
  * - [postCancelledAtFirst]; the first (highest-priority) handler cancels, remaining N-1 are skipped.
+ *
+ * A single event instance is reused and reset (two plain stores) before every post, so no allocation is
+ * measured, consistent with `PostThroughputBenchmark`. Handlers count on their own instance rather than on
+ * the event, so they do not serialise through one shared field. Both scenarios do identical per-op work
+ * apart from the cancellation itself.
  */
 @Suppress("unused")
 @State(Scope.Benchmark)
@@ -28,6 +33,7 @@ open class CancellablePostBenchmark {
 
     private lateinit var busNormal: EventBus
     private lateinit var busCancelled: EventBus
+    private val event = CancellableTestEvent()
 
     @Setup(Level.Trial)
     fun setup() {
@@ -44,28 +50,29 @@ open class CancellablePostBenchmark {
 
     @Benchmark
     fun postNotCancelled(bh: Blackhole) {
-        val e = CancellableTestEvent()
-        busNormal.post(e)
-        bh.consume(e.count)
+        val e = event
+        e.isCancelled = false
+        bh.consume(busNormal.post(e))
     }
 
     @Benchmark
     fun postCancelledAtFirst(bh: Blackhole) {
-        val e = CancellableTestEvent()
-        busCancelled.post(e)
-        bh.consume(e.count)
-        bh.consume(e.isCancelled)
+        val e = event
+        e.isCancelled = false
+        bh.consume(busCancelled.post(e))
     }
 
     class CancellableTestEvent : Event, Cancellable {
         override var isCancelled = false
-        var count = 0
     }
 
     class CountingSub {
+        @JvmField
+        var hits = 0L
+
         @Subscribe
         fun on(e: CancellableTestEvent) {
-            e.count++
+            hits++
         }
     }
 
