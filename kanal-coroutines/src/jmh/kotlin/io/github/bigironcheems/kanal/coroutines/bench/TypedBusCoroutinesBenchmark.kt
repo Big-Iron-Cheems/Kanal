@@ -41,8 +41,10 @@ import kotlin.time.Duration.Companion.seconds
  * adapter was only touched during untimed setup and both variants measured the same operation.
  *
  * ### nextEvent pairs
- * Unchanged here; they already post through the typed bus. They are dominated by per-operation
- * `runBlocking` and are reworked together with `NextEventBenchmark`.
+ * Same structure as `NextEventBenchmark`: one `runBlocking` per invocation with [BATCH]
+ * `nextEvent` / `nextEventOrNull` rounds inside it (the awaiting coroutine is started `UNDISPATCHED`, so
+ * it has subscribed when `async` returns), reported per round. The typed variants post and await through
+ * the typed bus. Each iteration verifies that no handler is left registered.
  */
 @Suppress("unused")
 @State(Scope.Benchmark)
@@ -145,6 +147,9 @@ open class TypedBusCoroutinesBenchmark {
     @TearDown(Level.Iteration)
     fun teardownIteration() {
         flowScope.cancel()
+        // nextEvent must not leave handlers behind; a leak would make later rounds slower and fail here.
+        check(!rawNextBus.isListening<PacketEvent>()) { "raw nextEvent left a handler registered" }
+        check(!typedNextUnderlying.isListening<PacketEvent>()) { "typed nextEvent left a handler registered" }
     }
 
     @TearDown(Level.Trial)
@@ -171,56 +176,50 @@ open class TypedBusCoroutinesBenchmark {
         typedFlowCounter.awaitMore(BATCH)
     }
 
-    // - nextEvent (CompletableDeferred barrier)
+    // - nextEvent / nextEventOrNull hit; one runBlocking per invocation, BATCH rounds inside it
 
     @Benchmark
+    @OperationsPerInvocation(BATCH)
+    @OutputTimeUnit(TimeUnit.NANOSECONDS)
     fun rawNextEvent(bh: Blackhole) = runBlocking {
-        val ready = CompletableDeferred<Unit>()
-        val deferred = async {
-            ready.complete(Unit)
-            rawNextBus.nextEvent<PacketEvent>()
+        repeat(BATCH) {
+            val deferred = async(start = CoroutineStart.UNDISPATCHED) { rawNextBus.nextEvent<PacketEvent>() }
+            bh.consume(rawNextBus.post(event))
+            bh.consume(deferred.await())
         }
-        ready.await()
-        rawNextBus.post(event)
-        bh.consume(deferred.await())
     }
 
     @Benchmark
+    @OperationsPerInvocation(BATCH)
+    @OutputTimeUnit(TimeUnit.NANOSECONDS)
     fun typedNextEvent(bh: Blackhole) = runBlocking {
-        val ready = CompletableDeferred<Unit>()
-        val deferred = async {
-            ready.complete(Unit)
-            typedNextBus.nextEvent<PacketEvent>()
+        repeat(BATCH) {
+            val deferred = async(start = CoroutineStart.UNDISPATCHED) { typedNextBus.nextEvent<PacketEvent>() }
+            bh.consume(typedNextBus.post(event))
+            bh.consume(deferred.await())
         }
-        ready.await()
-        typedNextBus.post(event)
-        bh.consume(deferred.await())
     }
 
-    // - nextEventOrNull hit path
-
     @Benchmark
+    @OperationsPerInvocation(BATCH)
+    @OutputTimeUnit(TimeUnit.NANOSECONDS)
     fun rawNextEventOrNull(bh: Blackhole) = runBlocking {
-        val ready = CompletableDeferred<Unit>()
-        val deferred = async {
-            ready.complete(Unit)
-            rawNextBus.nextEventOrNull<PacketEvent>(5.seconds)
+        repeat(BATCH) {
+            val deferred = async(start = CoroutineStart.UNDISPATCHED) { rawNextBus.nextEventOrNull<PacketEvent>(5.seconds) }
+            bh.consume(rawNextBus.post(event))
+            bh.consume(deferred.await())
         }
-        ready.await()
-        rawNextBus.post(event)
-        bh.consume(deferred.await())
     }
 
     @Benchmark
+    @OperationsPerInvocation(BATCH)
+    @OutputTimeUnit(TimeUnit.NANOSECONDS)
     fun typedNextEventOrNull(bh: Blackhole) = runBlocking {
-        val ready = CompletableDeferred<Unit>()
-        val deferred = async {
-            ready.complete(Unit)
-            typedNextBus.nextEventOrNull<PacketEvent>(5.seconds)
+        repeat(BATCH) {
+            val deferred = async(start = CoroutineStart.UNDISPATCHED) { typedNextBus.nextEventOrNull<PacketEvent>(5.seconds) }
+            bh.consume(typedNextBus.post(event))
+            bh.consume(deferred.await())
         }
-        ready.await()
-        typedNextBus.post(event)
-        bh.consume(deferred.await())
     }
 
     // - suspendHandler delivery; per event, batch posted then every launched handler completed
