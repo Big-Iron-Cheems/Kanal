@@ -7,21 +7,30 @@ import org.openjdk.jmh.annotations.*
 import java.util.concurrent.TimeUnit
 
 /**
- * Measures the cost of subscribing and unsubscribing handlers.
+ * Measures annotation-based subscription cost, separating **real registration** from the
+ * **idempotent no-op** path.
  *
- * A fresh [EventBus] is created per iteration ([Level.Iteration]) so each
- * measurement starts from an empty bus. However, the shared `invokerFactoryCache`
- * (keyed by [java.lang.reflect.Method]) persists across iterations; so after the
- * first warmup iteration the `LambdaMetafactory` cost is never paid again within
- * a single JVM run. All measurements here reflect the **warm-cache** path.
+ * `EventBus.subscribe(subscriber)` deduplicates by subscriber identity and method: subscribing an
+ * already-registered subscriber does the reflective handler scan but registers nothing. The earlier
+ * version of this benchmark cycled through a fixed pool of 1000 instances, so after the first 1000
+ * operations of every iteration it was measuring the no-op path while being named as registration.
  *
- * ### Cold cost
- * The first-ever subscribe for a given method (cache miss) is significantly more
- * expensive than subsequent calls; `LambdaMetafactory.metafactory` is paid once
- * per method per JVM lifetime.
+ * ### Real registration and removal
+ * - [subscribeThenUnsubscribeInstance] / [subscribeThenUnsubscribeStatic]: each operation registers
+ *   the handler and removes it again, so every operation performs a real registration (including
+ *   the `CopyOnWriteArrayList` insert and cache invalidation) and a real removal, and the listener
+ *   list size is constant. Registration and removal are **not** separable here: measuring
+ *   registration alone would require the list to grow, and `insertSorted` plus copy-on-write make
+ *   the cost depend on list size (that belongs to a subscription-scaling benchmark).
  *
- * Results are in microseconds because even the warm path involves reflection scanning
- * and map lookups; an order of magnitude slower than a `post` call.
+ * ### Idempotent re-subscription
+ * - [resubscribeInstanceAlreadyRegistered] / [resubscribeStaticAlreadyRegistered]: the subscriber
+ *   is registered in setup, so each operation is the dedup path: reflective scan of the subscriber
+ *   class, taking the registration lock, and an identity-map lookup. No listener is added.
+ *
+ * ### Warm vs cold
+ * The `LambdaMetafactory` invoker cache is shared and persists, so after warmup all results are the
+ * **warm** path. First-subscription cost per method is not measured here.
  */
 @Suppress("unused")
 @State(Scope.Thread)
@@ -29,39 +38,30 @@ import java.util.concurrent.TimeUnit
 @Measurement(iterations = 4, time = 2, timeUnit = TimeUnit.SECONDS)
 @Fork(value = 1, warmups = 1)
 @BenchmarkMode(Mode.AverageTime)
-@OutputTimeUnit(TimeUnit.MICROSECONDS)
+@OutputTimeUnit(TimeUnit.NANOSECONDS)
 open class SubscribeUnsubscribeBenchmark {
 
     private lateinit var bus: EventBus
-    private lateinit var pool: Array<InstanceSub>
-    private var index = 0
+    private lateinit var registeredBus: EventBus
+    private val instance = InstanceSub()
+
+    /** Already registered on [registeredBus] in setup; used by the idempotent-path benchmarks. */
+    private val alreadyRegistered = InstanceSub()
 
     @Setup(Level.Iteration)
     fun setup() {
         bus = EventBus()
-        pool = Array(1000) { InstanceSub() }
-        index = 0
+        registeredBus = EventBus()
+        registeredBus.subscribe(alreadyRegistered)
+        registeredBus.subscribeStatic(StaticSub::class.java)
     }
 
-    @Benchmark
-    fun subscribeInstance(): EventBus {
-        bus.subscribe(pool[index % pool.size])
-        index++
-        return bus   // prevent dead-code elimination of bus itself
-    }
+    // Real registration + removal
 
     @Benchmark
     fun subscribeThenUnsubscribeInstance(): EventBus {
-        val sub = pool[index % pool.size]
-        index++
-        bus.subscribe(sub)
-        bus.unsubscribe(sub)
-        return bus
-    }
-
-    @Benchmark
-    fun subscribeStatic(): EventBus {
-        bus.subscribeStatic(StaticSub::class.java)
+        bus.subscribe(instance)
+        bus.unsubscribe(instance)
         return bus
     }
 
@@ -72,12 +72,26 @@ open class SubscribeUnsubscribeBenchmark {
         return bus
     }
 
+    // Idempotent no-op path
+
+    @Benchmark
+    fun resubscribeInstanceAlreadyRegistered(): EventBus {
+        registeredBus.subscribe(alreadyRegistered)
+        return registeredBus
+    }
+
+    @Benchmark
+    fun resubscribeStaticAlreadyRegistered(): EventBus {
+        registeredBus.subscribeStatic(StaticSub::class.java)
+        return registeredBus
+    }
+
     class BenchEvent : Event
 
     class InstanceSub {
         @Subscribe
         fun on(e: BenchEvent) {
-            // No-op; we just want to measure the cost of registering the handler, not its execution.
+            // No-op: only registration cost is of interest, not handler execution.
         }
     }
 
@@ -85,7 +99,7 @@ open class SubscribeUnsubscribeBenchmark {
         @JvmStatic
         @Subscribe
         fun on(e: BenchEvent) {
-            // No-op; we just want to measure the cost of registering the handler, not its execution.
+            // No-op: only registration cost is of interest, not handler execution.
         }
     }
 }
