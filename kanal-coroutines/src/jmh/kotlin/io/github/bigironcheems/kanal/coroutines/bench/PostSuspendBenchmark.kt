@@ -22,7 +22,8 @@ import java.util.concurrent.TimeUnit
  *   inline on the calling thread.
  * - [suspendPostDefault]: `postSuspend` on [Dispatchers.Default]; includes the hop to the default
  *   pool and the resume back on the caller's event loop.
- * - [asyncPost]: `postAsync` on a virtual-thread executor, joined; reference for the async path.
+ * - [asyncPost]: `postAsync` to [handlerCount] `async = true` handlers on a virtual-thread executor,
+ *   joined; reference for the real async path (hand-off + completion, not the sync fallback).
  *
  * ### Why the suspend variants run in batches
  * `postSuspend` can only be called from a coroutine, and the JMH thread is not one. The earlier version
@@ -63,7 +64,7 @@ open class PostSuspendBenchmark {
         asyncBus = EventBus(asyncExecutor)
         repeat(handlerCount) {
             bus.subscribe(CountingSub())
-            asyncBus.subscribe(CountingSub())
+            asyncBus.subscribe(AsyncCountingSub())
         }
         // warm dispatch caches
         bus.post(event)
@@ -103,13 +104,28 @@ open class PostSuspendBenchmark {
         repeat(BATCH) { bh.consume(bus.postSuspend(event, Dispatchers.Default)) }
     }
 
-    /** `postAsync` on a virtual-thread executor, blocked on with `join()`; reference for the async path. */
+    /**
+     * `postAsync` to `async = true` handlers on a virtual-thread executor, blocked on with `join()`.
+     * With only sync handlers `postAsync` returns a completed future without touching the executor,
+     * so the handlers here must be async for this to measure the executor path.
+     */
     @Benchmark
     fun asyncPost(bh: Blackhole) {
         bh.consume(asyncBus.postAsync(event).join())
     }
 
     class BenchEvent : Event
+
+    class AsyncCountingSub {
+        /** Written from executor threads; never read by the benchmark, so no synchronisation is needed. */
+        @JvmField
+        var hits = 0L
+
+        @Subscribe(async = true)
+        fun on(e: BenchEvent) {
+            hits++
+        }
+    }
 
     class CountingSub {
         @JvmField

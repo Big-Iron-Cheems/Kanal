@@ -16,21 +16,14 @@ import org.openjdk.jmh.infra.Blackhole
 import java.util.concurrent.TimeUnit
 
 /**
- * Measures the costs of [asFlow], with no per-operation `runBlocking`:
+ * Measures the per-event costs of [asFlow], with no per-operation `runBlocking`
+ * (subscribe/cancel cost lives in [AsFlowLifecycleBenchmark], which has no [eventCount] axis):
  *
  * - [directSubscribe]: [eventCount] posts to a plain `@Subscribe` handler; the raw dispatch baseline
  *   for the same batch size as [flowDelivery].
- * - [asFlowSubscribeCancel]: starting a flow collector and cancelling it; registration plus cleanup.
- *   No events are posted.
  * - [flowDelivery]: post [eventCount] events to a bus with an active collector, then wait until the
  *   collector has observed all of them. This is post + `trySend` + hand-off to the collector +
  *   `onEach`, for a batch of [eventCount].
- *
- * ### Subscribe + cancel
- * The collector is launched in a [Dispatchers.Unconfined] scope, so `asFlow` registers its handler and
- * cancellation unregisters it on the calling thread, synchronously. No `runBlocking` or `join()` is
- * needed; the benchmark asserts the job is complete after `cancel()` and fails if not. The earlier
- * version wrapped every operation in `runBlocking`, which dominated the reported ~7 µs.
  *
  * ### Delivery
  * The earlier `postToActiveFlow` posted into a collector running on another thread without waiting, at
@@ -55,8 +48,6 @@ open class AsFlowBenchmark {
     var eventCount: Int = 0
 
     private lateinit var baselineBus: EventBus
-    private lateinit var subscribeBus: EventBus
-    private lateinit var subscribeScope: CoroutineScope
     private lateinit var activeFlowBus: EventBus
     private lateinit var activeFlowScope: CoroutineScope
     private lateinit var deliveryCounter: DeliveryCounter
@@ -72,9 +63,6 @@ open class AsFlowBenchmark {
 
     @Setup(Level.Iteration)
     fun setupIteration() {
-        subscribeBus = EventBus()
-        subscribeScope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
-
         deliveryCounter = DeliveryCounter()
         activeFlowBus = EventBus()
         activeFlowScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
@@ -93,22 +81,12 @@ open class AsFlowBenchmark {
     @TearDown(Level.Iteration)
     fun teardownIteration() {
         activeFlowScope.cancel()
-        subscribeScope.cancel()
     }
 
     /** Baseline: [eventCount] posts to a plain synchronous `@Subscribe` handler. */
     @Benchmark
     fun directSubscribe(bh: Blackhole) {
         repeat(eventCount) { bh.consume(baselineBus.post(event)) }
-    }
-
-    /** Start a flow collector and cancel it: subscription registration plus cleanup. No events posted. */
-    @Benchmark
-    fun asFlowSubscribeCancel(bh: Blackhole) {
-        val job = subscribeBus.asFlow<BenchEvent>().launchIn(subscribeScope)
-        job.cancel()
-        check(job.isCompleted) { "collector did not complete synchronously on Unconfined" }
-        bh.consume(job)
     }
 
     /** Post [eventCount] events to an active collector and wait until it has observed all of them. */

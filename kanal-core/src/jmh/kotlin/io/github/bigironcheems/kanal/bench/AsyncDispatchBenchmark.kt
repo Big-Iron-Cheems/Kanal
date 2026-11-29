@@ -32,7 +32,7 @@ import java.util.concurrent.TimeUnit
 @Measurement(iterations = 4, time = 2, timeUnit = TimeUnit.SECONDS)
 @Fork(value = 1, warmups = 1)
 @BenchmarkMode(Mode.AverageTime)
-@OutputTimeUnit(TimeUnit.MICROSECONDS)
+@OutputTimeUnit(TimeUnit.NANOSECONDS)
 open class AsyncDispatchBenchmark {
 
     enum class Scenario { ALL_SYNC, ALL_ASYNC, MIXED }
