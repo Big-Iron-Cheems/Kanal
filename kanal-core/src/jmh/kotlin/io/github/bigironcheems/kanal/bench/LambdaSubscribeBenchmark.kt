@@ -32,7 +32,7 @@ import java.util.concurrent.TimeUnit
 @State(Scope.Thread)
 @Warmup(iterations = 4, time = 2, timeUnit = TimeUnit.SECONDS)
 @Measurement(iterations = 8, time = 2, timeUnit = TimeUnit.SECONDS)
-@Fork(value = 2, warmups = 1)
+@Fork(value = 2, warmups = 0)
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 open class LambdaSubscribeBenchmark {

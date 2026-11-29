@@ -45,7 +45,7 @@ import java.util.concurrent.atomic.AtomicInteger
 @State(Scope.Benchmark)
 @Warmup(iterations = 4, time = 2, timeUnit = TimeUnit.SECONDS)
 @Measurement(iterations = 4, time = 2, timeUnit = TimeUnit.SECONDS)
-@Fork(value = 4, warmups = 1)
+@Fork(value = 4, warmups = 0)
 @BenchmarkMode(Mode.Throughput)
 @OutputTimeUnit(TimeUnit.SECONDS)
 open class ConcurrentPostVsMutateBenchmark {

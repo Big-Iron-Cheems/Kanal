@@ -14,3 +14,6 @@ jmh {
         resultsFile.set(layout.buildDirectory.file("reports/jmh/results.json"))
     }
 }
+
+// Compile benchmarks on every `check`, so production changes cannot silently break them.
+tasks.named("check") { dependsOn("jmhClasses") }

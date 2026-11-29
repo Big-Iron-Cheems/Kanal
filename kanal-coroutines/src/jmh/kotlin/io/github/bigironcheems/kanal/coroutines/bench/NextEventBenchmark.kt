@@ -48,7 +48,7 @@ import kotlin.time.Duration.Companion.seconds
 @State(Scope.Thread)
 @Warmup(iterations = 5, time = 2, timeUnit = TimeUnit.SECONDS)
 @Measurement(iterations = 6, time = 2, timeUnit = TimeUnit.SECONDS)
-@Fork(value = 2, warmups = 1)
+@Fork(value = 2, warmups = 0)
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MICROSECONDS)
 open class NextEventBenchmark {

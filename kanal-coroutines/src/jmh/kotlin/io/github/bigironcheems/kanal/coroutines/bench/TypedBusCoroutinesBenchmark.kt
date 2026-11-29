@@ -50,7 +50,7 @@ import kotlin.time.Duration.Companion.seconds
 @State(Scope.Benchmark)
 @Warmup(iterations = 4, time = 2, timeUnit = TimeUnit.SECONDS)
 @Measurement(iterations = 4, time = 2, timeUnit = TimeUnit.SECONDS)
-@Fork(value = 1, warmups = 1)
+@Fork(value = 1, warmups = 0)
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MICROSECONDS)
 open class TypedBusCoroutinesBenchmark {
