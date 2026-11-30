@@ -55,7 +55,7 @@ import java.util.concurrent.atomic.AtomicLong
 @Suppress("unused")
 @State(Scope.Benchmark)
 @Warmup(iterations = 8, time = 1, timeUnit = TimeUnit.SECONDS)
-@Measurement(iterations = 6, time = 1, timeUnit = TimeUnit.SECONDS)
+@Measurement(iterations = 10, time = 1, timeUnit = TimeUnit.SECONDS)
 @Fork(value = 3, warmups = 0)
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
