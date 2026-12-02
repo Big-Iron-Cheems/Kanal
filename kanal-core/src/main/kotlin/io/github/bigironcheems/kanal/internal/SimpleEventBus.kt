@@ -105,6 +105,32 @@ internal class SimpleEventBus(
          * Immutable "no handlers" result. Never written into [dispatchCache]; see [resolveDispatchList].
          */
         private val EMPTY_DISPATCH = DispatchList(emptyList(), false, emptyList())
+
+        /**
+         * Memoized [computeSupertypes] per class. A class's hierarchy never changes, so this needs no
+         * invalidation. A [ClassValue] is used rather than a map so entries are tied to the class's
+         * lifetime and do not keep it, or its class loader, reachable after it would otherwise be unloaded.
+         * Shared by all buses.
+         */
+        private val SUPERTYPES = object : ClassValue<List<Class<*>>>() {
+            override fun computeValue(type: Class<*>): List<Class<*>> = computeSupertypes(type)
+        }
+
+        private fun computeSupertypes(klass: Class<*>): List<Class<*>> {
+            val result = mutableListOf<Class<*>>()
+            val queue = ArrayDeque<Class<*>>()
+            val seen = HashSet<Class<*>>()
+            queue.add(klass)
+            while (queue.isNotEmpty()) {
+                val cur = queue.removeFirst()
+                if (cur == Any::class.java || !seen.add(cur)) continue
+                // Only include types that are subtypes of Event.
+                if (Event::class.java.isAssignableFrom(cur)) result.add(cur)
+                cur.superclass?.let { queue.add(it) }
+                cur.interfaces.forEach { queue.add(it) }
+            }
+            return result
+        }
     }
 
     //  Internal types
@@ -547,21 +573,7 @@ internal class SimpleEventBus(
      * including [klass] itself, all superclasses, and all implemented interfaces.
      * [Any] / [Object] is excluded.
      */
-    private fun supertypes(klass: Class<*>): List<Class<*>> {
-        val result = mutableListOf<Class<*>>()
-        val queue = ArrayDeque<Class<*>>()
-        val seen = HashSet<Class<*>>()
-        queue.add(klass)
-        while (queue.isNotEmpty()) {
-            val cur = queue.removeFirst()
-            if (cur == Any::class.java || !seen.add(cur)) continue
-            // Only include types that are subtypes of Event.
-            if (Event::class.java.isAssignableFrom(cur)) result.add(cur)
-            cur.superclass?.let { queue.add(it) }
-            cur.interfaces.forEach { queue.add(it) }
-        }
-        return result
-    }
+    private fun supertypes(klass: Class<*>): List<Class<*>> = SUPERTYPES[klass]
 
     //  Registration helpers
 
