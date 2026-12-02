@@ -638,7 +638,8 @@ internal class SimpleEventBus(
      * - `samType     = (Object)void`; fully erased so the factory inserts a
      *   checkcast rather than requiring an exact type match at the call site.
      * - `invokedType = ()Consumer` (static) or `(DeclaringClass)Consumer` (instance).
-     * - `implType    = handle.type()`; the concrete method signature.
+     * - `instantiatedType = handle.type()` (static) or `handle.type()` without the receiver (instance); the
+     *   concrete method signature, with the same arity as `samType`.
      *
      * Falls back to [reflectionInvokerFactory] if [LambdaMetafactory] is
      * unavailable (e.g. strongly encapsulated module).
@@ -668,8 +669,10 @@ internal class SimpleEventBus(
                 val declaringClass = method.declaringClass
                 val samType = MethodType.methodType(Void.TYPE, Any::class.java)
                 val invokedType = MethodType.methodType(Consumer::class.java, declaringClass)
-                val implType = handle.type()
-                val site = LambdaMetafactory.metafactory(lookup, "accept", invokedType, samType, handle, implType)
+                // The instantiated type must have the same arity as samType, so it excludes the receiver
+                // (handle.type() leads with it for instance methods); the receiver is bound via invokedType.
+                val instantiatedType = handle.type().dropParameterTypes(0, 1)
+                val site = LambdaMetafactory.metafactory(lookup, "accept", invokedType, samType, handle, instantiatedType)
                 val siteTarget = site.target
                 { inst ->
                     @Suppress("UNCHECKED_CAST")
