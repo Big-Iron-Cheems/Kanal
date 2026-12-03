@@ -6,40 +6,33 @@ import io.github.bigironcheems.kanal.Subscribe
 import org.openjdk.jmh.annotations.*
 import org.openjdk.jmh.infra.Blackhole
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.LongAdder
+import java.util.concurrent.locks.LockSupport
 
 /**
- * Measures `SimpleEventBus`'s lock-contention behaviour under concurrent posting and
- * mutation. No other benchmark in this suite exercises this: [PostThroughputBenchmark]
- * and [SubscribeUnsubscribeBenchmark] are both effectively single-threaded
- * (`@State(Scope.Thread)`), so neither can observe `synchronized(lock)` contention on
- * the mutation path or its effect on the lock-free `post` read path.
+ * Effect of subscription changes on concurrent posting. `post` is lock-free on a cache hit, while mutations take one
+ * global lock and evict dispatch-cache entries; this benchmark measures what posting threads pay for that.
  *
- * Uses JMH's `@Group` mechanism: poster and mutator threads run *concurrently* within
- * the same iteration against one shared `EventBus` (`@State(Scope.Benchmark)`).
+ * One JMH group with 3 poster threads and 1 mutator thread against a shared bus. The mutator behaviour is the
+ * [mutator] parameter:
+ * - `NONE`: the mutator thread only parks. Control: same thread count, no mutation.
+ * - `RARE_DISJOINT` / `RARE_SAME`: one subscribe+unsubscribe, then park for about 1 ms, so at most about 1000 pairs
+ *   per second. Far above realistic rates (plugin loads, GUI toggles), so a negligible effect here means a
+ *   negligible effect in practice.
+ * - `SATURATED_DISJOINT` / `SATURATED_SAME`: mutate back to back. A stress test, not a workload.
  *
- * Two scenarios, selected via [disjointTypes]:
- * - `true`  (disjoint) - posters post [TypeA]; mutators subscribe/unsubscribe [TypeB].
- *   Isolates whether unrelated-type mutation still disturbs posting. Mutations still take the
- *   single global `lock`, but `dispatchCache` invalidation is scoped to entries whose supertype
- *   closure contains the mutated type, so the posted type's cached dispatch list is not evicted.
- *   Remaining interference comes from the mutator's lock acquisition, allocation and CPU use,
- *   not from cache rebuilds.
- * - `false` (same-type) - posters and mutators both operate on [TypeA]. The realistic
- *   worst case: every mutation invalidates the exact cache entry posters are reading,
- *   forcing a cold dispatch-list rebuild on the next post of that type.
+ * `DISJOINT` mutates [TypeB] while posters post [TypeA]; the posted type's cached dispatch list is not evicted.
+ * `SAME` mutates [TypeA], so every mutation evicts the list posters read and the next post rebuilds it.
  *
  * ### Reading the results
- * JMH reports a group's primary score as the **sum** over all of its methods, so the `contended`
- * primary score adds mutator operations to poster operations. Compare the per-method secondary
- * results instead: `contended:postThroughput` against `uncontended:postUncontended` for the effect of
- * mutation on posting. Both groups are 4 poster threads, but `contended` runs 5 threads in total
- * (4 posters + 1 mutator); on a machine with fewer than 5 hardware threads the comparison is partly
- * oversubscription, so record the core count with the results.
+ * Compare `postThroughput` between parameter values; JMH's group primary score also adds mutator operations, so use
+ * the per-method secondary results. `mutateThroughput` is reported so the achieved mutation rate is visible.
  *
- * Thread split is 4 posters : 1 mutator, reflecting the read-heavy workload the current
- * design targets (see `design.typ`, "Why CopyOnWriteArrayList"). If results are
- * inconclusive at this ratio, rerun with the group thread counts adjusted.
+ * ### Pinning
+ * Run with `taskset -c 4-7` on the i7-1355U: one 4-core E-core cluster, so 4 threads get 4 CPUs sharing an L2 and the
+ * OS cannot move threads between clusters. The earlier layout (5 threads on 8 E-cores) showed 35-70% fork-to-fork
+ * spread that tracked thread placement, not the bus. On other machines pin the 4 threads to one cache domain, or the
+ * absolute numbers and the spread are not comparable.
  */
 @Suppress("unused")
 @State(Scope.Benchmark)
@@ -50,72 +43,80 @@ import java.util.concurrent.atomic.AtomicInteger
 @OutputTimeUnit(TimeUnit.SECONDS)
 open class ConcurrentPostVsMutateBenchmark {
 
-    /** `true`: mutators touch a different event type than posters. `false`: same type. */
-    @Param("true", "false")
-    var disjointTypes: Boolean = true
+    enum class Mutator { NONE, RARE_DISJOINT, RARE_SAME, SATURATED_DISJOINT, SATURATED_SAME }
+
+    @Param("NONE", "RARE_DISJOINT", "RARE_SAME", "SATURATED_DISJOINT", "SATURATED_SAME")
+    var mutator: Mutator = Mutator.NONE
 
     private lateinit var bus: EventBus
     private val postedEvent = TypeA()
-
-    // Distinguishes mutator-thread iterations only to keep the JIT from folding the
-    // subscribe/unsubscribe pair into a no-op; not otherwise meaningful.
-    private val mutationCounter = AtomicInteger(0)
+    private val sink = LongAdder()
 
     @Setup(Level.Trial)
     fun setup() {
         bus = EventBus()
-        // Seed steady-state handlers so post() does real dispatch-list work,
-        // not an empty-list fast path.
+        // Seed one steady-state handler per type so post() does real dispatch-list work.
         bus.subscribe(TypeAHandler())
-        if (disjointTypes) bus.subscribe(TypeBHandler())
-        bus.post(postedEvent) // warm the dispatch cache for the posted type
+        bus.subscribe(TypeBHandler())
+        bus.post(postedEvent)
+
+        // Delivery check on a counting handler: proves posts reach handlers on this bus before anything is timed.
+        val counting = CountingHandler(sink)
+        bus.subscribe(counting)
+        bus.post(postedEvent)
+        check(sink.sum() == 1L) { "bus did not deliver to the counting handler" }
+        bus.unsubscribe(counting)
+        bus.post(postedEvent) // re-warm the posted type's dispatch list
     }
 
-    /**
-     * Control: four concurrent poster threads, but no mutation.
-     *
-     * This measures the cost of concurrent reads against a stable, already-warmed
-     * dispatch cache. Comparing it with `contended.postThroughput` separates
-     * ordinary 4-thread contention/oversubscription from invalidation caused by
-     * concurrent mutation.
-     */
-    @Benchmark
-    @Group("uncontended")
-    @GroupThreads(4)
-    fun postUncontended(bh: Blackhole) {
-        bh.consume(bus.post(postedEvent))
+    @TearDown(Level.Trial)
+    fun teardown() {
+        // Mutations must have netted out to the seeded handlers: a counting handler added now sees exactly one post.
+        val before = sink.sum()
+        val counting = CountingHandler(sink)
+        bus.subscribe(counting)
+        bus.post(postedEvent)
+        check(sink.sum() == before + 1) { "dispatch state is inconsistent after the run" }
+        bus.unsubscribe(counting)
     }
 
-    /** Posting thread: repeatedly posts [TypeA], reading whatever registry state is current. */
     @Benchmark
-    @Group("contended")
-    @GroupThreads(4)
+    @Group("mixed")
+    @GroupThreads(3)
     fun postThroughput(bh: Blackhole) {
         bh.consume(bus.post(postedEvent))
     }
 
-    /**
-     * Mutator thread: repeatedly subscribes then unsubscribes a fresh handler instance
-     * on [TypeA] (same-type scenario) or [TypeB] (disjoint scenario), per [disjointTypes].
-     * Each iteration invalidates the affected `dispatchCache` entries twice (subscribe +
-     * unsubscribe) while holding `lock`, which posting threads never take. Net handler
-     * count returns to the seeded baseline after each iteration; the identity-registration
-     * maps do not grow unboundedly across iterations.
-     */
     @Benchmark
-    @Group("contended")
+    @Group("mixed")
     @GroupThreads(1)
     fun mutateThroughput(bh: Blackhole) {
-        bh.consume(mutationCounter.incrementAndGet())
-        if (disjointTypes) {
-            val handler = TypeBHandler()
-            bus.subscribe(handler)
-            bus.unsubscribe(handler)
-        } else {
-            val handler = TypeAHandler()
-            bus.subscribe(handler)
-            bus.unsubscribe(handler)
+        when (mutator) {
+            Mutator.NONE -> LockSupport.parkNanos(PARK_NANOS)
+            Mutator.RARE_DISJOINT -> {
+                mutateDisjoint(); LockSupport.parkNanos(PARK_NANOS)
+            }
+
+            Mutator.RARE_SAME -> {
+                mutateSame(); LockSupport.parkNanos(PARK_NANOS)
+            }
+
+            Mutator.SATURATED_DISJOINT -> mutateDisjoint()
+            Mutator.SATURATED_SAME -> mutateSame()
         }
+        bh.consume(mutator)
+    }
+
+    private fun mutateDisjoint() {
+        val handler = TypeBHandler()
+        bus.subscribe(handler)
+        bus.unsubscribe(handler)
+    }
+
+    private fun mutateSame() {
+        val handler = TypeAHandler()
+        bus.subscribe(handler)
+        bus.unsubscribe(handler)
     }
 
     class TypeA : Event
@@ -133,5 +134,16 @@ open class ConcurrentPostVsMutateBenchmark {
         fun on(e: TypeB) {
             // No-op.
         }
+    }
+
+    class CountingHandler(private val sink: LongAdder) {
+        @Subscribe
+        fun on(e: TypeA) {
+            sink.increment()
+        }
+    }
+
+    private companion object {
+        const val PARK_NANOS = 1_000_000L
     }
 }
