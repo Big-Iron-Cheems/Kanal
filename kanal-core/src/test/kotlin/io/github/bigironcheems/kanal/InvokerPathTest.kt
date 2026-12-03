@@ -1,58 +1,202 @@
 package io.github.bigironcheems.kanal
 
+import io.github.bigironcheems.kanal.internal.SimpleEventBus
 import kotlin.test.*
 
 /**
- * Annotated handlers are meant to be dispatched through a `LambdaMetafactory` invoker, with reflection only
- * as a fallback. A failure to build the invoker is swallowed and silently falls back, so it is invisible
- * to behavioural tests; these check the stack of a throwing handler for reflection frames instead.
+ * Annotated handlers are dispatched through a `LambdaMetafactory` invoker, with reflection only as a
+ * fallback. A failure to build the invoker falls back silently and is invisible to behavioural tests, so
+ * these tests assert on the bus's fallback counter for every supported handler shape, and exercise the
+ * fallback factory directly.
  */
 class InvokerPathTest {
 
     class Ev : Event
 
-    class InstanceHandler {
+    // Handler shapes
+
+    class PublicInstance {
+        var hits = 0
+
         @Subscribe
-        fun on(e: Ev): Unit = throw IllegalStateException("boom")
+        fun on(e: Ev) {
+            hits++
+        }
     }
 
-    object StaticHandler {
+    class PrivateMethod {
+        var hits = 0
+
+        @Subscribe
+        private fun on(e: Ev) {
+            hits++
+        }
+    }
+
+    private class PrivateClass {
+        var hits = 0
+
+        @Subscribe
+        fun on(e: Ev) {
+            hits++
+        }
+    }
+
+    abstract class Base {
+        var hits = 0
+
+        @Subscribe
+        fun on(e: Ev) {
+            hits++
+        }
+    }
+
+    class Derived : Base()
+
+    object KotlinObject {
+        var hits = 0
+
+        @Subscribe
+        fun on(e: Ev) {
+            hits++
+        }
+    }
+
+    object StaticInObject {
+        var hits = 0
+
         @JvmStatic
         @Subscribe
+        fun on(e: Ev) {
+            hits++
+        }
+    }
+
+    private fun fallbacks(bus: EventBus): Long = (bus as SimpleEventBus).reflectionFallbackCount
+
+    // Supported shapes never fall back
+
+    @Test
+    fun `public instance handler uses an invoker`() {
+        val bus = EventBus()
+        val h = PublicInstance()
+        bus.subscribe(h)
+        bus.post(Ev())
+        assertEquals(1, h.hits)
+        assertEquals(0, fallbacks(bus))
+    }
+
+    @Test
+    fun `private handler method uses an invoker`() {
+        val bus = EventBus()
+        val h = PrivateMethod()
+        bus.subscribe(h)
+        bus.post(Ev())
+        assertEquals(1, h.hits)
+        assertEquals(0, fallbacks(bus))
+    }
+
+    @Test
+    fun `private handler class uses an invoker`() {
+        val bus = EventBus()
+        val h = PrivateClass()
+        bus.subscribe(h)
+        bus.post(Ev())
+        assertEquals(1, h.hits)
+        assertEquals(0, fallbacks(bus))
+    }
+
+    @Test
+    fun `handler inherited from a base class uses an invoker`() {
+        val bus = EventBus()
+        val h = Derived()
+        bus.subscribe(h)
+        bus.post(Ev())
+        assertEquals(1, h.hits)
+        assertEquals(0, fallbacks(bus))
+    }
+
+    @Test
+    fun `anonymous object handler uses an invoker`() {
+        val bus = EventBus()
+        var hits = 0
+        bus.subscribe(object {
+            @Subscribe
+            fun on(e: Ev) {
+                hits++
+            }
+        })
+        bus.post(Ev())
+        assertEquals(1, hits)
+        assertEquals(0, fallbacks(bus))
+    }
+
+    @Test
+    fun `kotlin object instance handler uses an invoker`() {
+        val bus = EventBus()
+        KotlinObject.hits = 0
+        bus.subscribe(KotlinObject)
+        bus.post(Ev())
+        assertEquals(1, KotlinObject.hits)
+        assertEquals(0, fallbacks(bus))
+    }
+
+    @Test
+    fun `static handler uses an invoker`() {
+        val bus = EventBus()
+        StaticInObject.hits = 0
+        bus.subscribeStatic(StaticInObject::class.java)
+        bus.post(Ev())
+        assertEquals(1, StaticInObject.hits)
+        assertEquals(0, fallbacks(bus))
+    }
+
+    @Test
+    fun `counter is per bus and independent of the shared factory cache`() {
+        // Same Method on a second bus: the factory is already cached, the count must still be per bus.
+        val a = EventBus()
+        val b = EventBus()
+        a.subscribe(PublicInstance())
+        b.subscribe(PublicInstance())
+        assertEquals(0, fallbacks(a))
+        assertEquals(0, fallbacks(b))
+    }
+
+    // The reflection fallback itself
+
+    private val method = PublicInstance::class.java.getDeclaredMethod("on", Ev::class.java)
+
+    @Test
+    fun `reflection factory is flagged and invokes an instance handler`() {
+        val factory = SimpleEventBus().reflectionInvokerFactory(method)
+        assertTrue(factory.usesReflection)
+
+        val h = PublicInstance()
+        factory.create(h)(Ev())
+        assertEquals(1, h.hits)
+    }
+
+    @Test
+    fun `reflection factory invokes a static handler`() {
+        val m = StaticInObject::class.java.getDeclaredMethod("on", Ev::class.java)
+        val factory = SimpleEventBus().reflectionInvokerFactory(m)
+        assertTrue(factory.usesReflection)
+
+        StaticInObject.hits = 0
+        factory.create(null)(Ev())
+        assertEquals(1, StaticInObject.hits)
+    }
+
+    class Thrower {
+        @Subscribe
         fun on(e: Ev): Unit = throw IllegalStateException("boom")
     }
 
-    /**
-     * Only the frames between the handler and the bus's `invokeEntry` are inspected; frames below it
-     * belong to the test runner, which may itself use reflection.
-     */
-    private fun usesReflection(t: Throwable): Boolean = t.stackTrace.takeWhile { it.methodName != "invokeEntry" }.any {
-        it.className == "java.lang.reflect.Method" ||
-            it.className.startsWith("jdk.internal.reflect.") ||
-            it.className.contains("reflectionInvokerFactory")
-    }
-
     @Test
-    fun `instance handler is not dispatched through reflection`() {
-        var caught: Throwable? = null
-        val bus = EventBus { caught = it }
-        bus.subscribe(InstanceHandler())
-        bus.post(Ev())
-
-        val t = checkNotNull(caught) { "handler exception not routed" }
-        assertIs<IllegalStateException>(t)
-        assertFalse(usesReflection(t), t.stackTrace.joinToString("\n"))
-    }
-
-    @Test
-    fun `static handler is not dispatched through reflection`() {
-        var caught: Throwable? = null
-        val bus = EventBus { caught = it }
-        bus.subscribeStatic(StaticHandler::class.java)
-        bus.post(Ev())
-
-        val t = checkNotNull(caught) { "handler exception not routed" }
-        assertIs<IllegalStateException>(t)
-        assertFalse(usesReflection(t), t.stackTrace.joinToString("\n"))
+    fun `reflection factory unwraps the handler's exception`() {
+        val m = Thrower::class.java.getDeclaredMethod("on", Ev::class.java)
+        val invoker = SimpleEventBus().reflectionInvokerFactory(m).create(Thrower())
+        val e = assertFailsWith<IllegalStateException> { invoker(Ev()) }
+        assertEquals("boom", e.message)
     }
 }

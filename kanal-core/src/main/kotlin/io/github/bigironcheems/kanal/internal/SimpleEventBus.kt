@@ -1,6 +1,7 @@
 package io.github.bigironcheems.kanal.internal
 
 import io.github.bigironcheems.kanal.*
+import java.lang.invoke.LambdaConversionException
 import java.lang.invoke.LambdaMetafactory
 import java.lang.invoke.MethodHandles
 import java.lang.invoke.MethodType
@@ -12,6 +13,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.LongAdder
 import java.util.function.Consumer
 
 /**
@@ -54,7 +56,7 @@ import java.util.function.Consumer
  *   entries stay warm. Wildcard mutations and [unsubscribeAll] still clear the cache in full,
  *   since [wildcardListeners] contributes to every entry.
  *
- * - `invokerFactoryCache: ConcurrentHashMap<Method, (Any?) -> (Event) -> Unit>`; shared
+ * - `invokerFactoryCache: ConcurrentHashMap<Method, InvokerFactory>`; shared
  *   across all bus instances. [LambdaMetafactory] is paid at most once per [Method] per JVM
  *   lifetime. For instance methods the factory is then called per-subscriber to bind the receiver.
  *
@@ -95,11 +97,11 @@ internal class SimpleEventBus(
          *   subscriber gets its own bound consumer while paying the [LambdaMetafactory]
          *   cost only once per method per JVM lifetime.
          *
-         * Stored as `(Any?) -> (Event) -> Unit`:
+         * Each [InvokerFactory] holds a `(Any?) -> (Event) -> Unit`:
          *   - argument: subscriber instance (ignored for statics)
          *   - return: the ready-to-call invoker lambda
          */
-        private val invokerFactoryCache = ConcurrentHashMap<Method, (Any?) -> (Event) -> Unit>()
+        private val invokerFactoryCache = ConcurrentHashMap<Method, InvokerFactory>()
 
         /**
          * Immutable "no handlers" result. Never written into [dispatchCache]; see [resolveDispatchList].
@@ -134,6 +136,15 @@ internal class SimpleEventBus(
     }
 
     //  Internal types
+
+    /**
+     * An unbound invoker factory for one [Method].
+     *
+     * @param create          Maps a subscriber instance (ignored for statics) to the invoker bound to it.
+     * @param usesReflection  `true` if [create] dispatches through [Method.invoke] because a
+     *                        [LambdaMetafactory] invoker could not be built for the method.
+     */
+    internal class InvokerFactory(val create: (Any?) -> (Event) -> Unit, val usesReflection: Boolean)
 
     /**
      * A compiled (or reflection-fallback) entry for a single handler method.
@@ -248,6 +259,14 @@ internal class SimpleEventBus(
 
     // Guards subscribe / unsubscribe mutations.
     private val lock = Any()
+
+    private val reflectionFallbacks = LongAdder()
+
+    /**
+     * Number of registrations on this bus whose handler is dispatched through reflection instead of a
+     * [LambdaMetafactory] invoker. Counted per registration, independent of the shared factory cache.
+     */
+    internal val reflectionFallbackCount: Long get() = reflectionFallbacks.sum()
 
     //  EventBus
 
@@ -612,7 +631,8 @@ internal class SimpleEventBus(
     private fun register(method: Method, annotation: Subscribe, instance: Any?, owner: Class<*>) {
         val eventType = method.parameterTypes[0]
         val factory = invokerFactoryCache.getOrPut(method) { buildInvokerFactory(method) }
-        val invoker = factory(instance)
+        if (factory.usesReflection) reflectionFallbacks.increment()
+        val invoker = factory.create(instance)
         val entry = ListenerEntry(annotation.priority, instance, owner, annotation.async, invoker)
         insertSorted(listeners.getOrPut(eventType) { CopyOnWriteArrayList() }, entry)
     }
@@ -642,9 +662,9 @@ internal class SimpleEventBus(
      *   concrete method signature, with the same arity as `samType`.
      *
      * Falls back to [reflectionInvokerFactory] if [LambdaMetafactory] is
-     * unavailable (e.g. strongly encapsulated module).
+     * unavailable (e.g. strongly encapsulated module); see the catch clause for exactly which failures qualify.
      */
-    private fun buildInvokerFactory(method: Method): (Any?) -> (Event) -> Unit {
+    private fun buildInvokerFactory(method: Method): InvokerFactory {
         val isStatic = Modifier.isStatic(method.modifiers)
         return try {
             val callerLookup = MethodHandles.lookup()
@@ -664,7 +684,7 @@ internal class SimpleEventBus(
                 @Suppress("UNCHECKED_CAST")
                 val consumer = site.target.invoke() as Consumer<Event>
                 val invoker: (Event) -> Unit = consumer::accept
-                { _ -> invoker }
+                InvokerFactory({ _ -> invoker }, usesReflection = false)
             } else {
                 val declaringClass = method.declaringClass
                 val samType = MethodType.methodType(Void.TYPE, Any::class.java)
@@ -674,14 +694,21 @@ internal class SimpleEventBus(
                 val instantiatedType = handle.type().dropParameterTypes(0, 1)
                 val site = LambdaMetafactory.metafactory(lookup, "accept", invokedType, samType, handle, instantiatedType)
                 val siteTarget = site.target
-                { inst ->
+                InvokerFactory({ inst ->
                     @Suppress("UNCHECKED_CAST")
                     val consumer = siteTarget.invoke(inst) as Consumer<Event>
                     consumer::accept
-                }
+                }, usesReflection = false)
             }
-        } catch (_: Throwable) {
-            reflectionInvokerFactory(method)
+        } catch (e: Exception) {
+            // Only failures meaning "this method cannot get a LambdaMetafactory invoker" fall back.
+            // Anything else is a defect and propagates.
+            when (e) {
+                is IllegalAccessException, is SecurityException, is LambdaConversionException ->
+                    reflectionInvokerFactory(method)
+
+                else -> throw e
+            }
         }
     }
 
@@ -693,10 +720,10 @@ internal class SimpleEventBus(
      * every dispatch. [InvocationTargetException] is unwrapped so the original
      * cause reaches the bus's [exceptionHandler], not the wrapper.
      *
-     * Returns the same unbound `(Any?) -> (Event) -> Unit` shape as
-     * [buildInvokerFactory] so callers treat both paths identically.
+     * Returns an [InvokerFactory] with the same shape as [buildInvokerFactory], flagged
+     * [InvokerFactory.usesReflection], so callers treat both paths identically.
      */
-    private fun reflectionInvokerFactory(method: Method): (Any?) -> (Event) -> Unit {
+    internal fun reflectionInvokerFactory(method: Method): InvokerFactory {
         method.isAccessible = true
         return if (Modifier.isStatic(method.modifiers)) {
             val invoker: (Event) -> Unit = { e ->
@@ -706,9 +733,9 @@ internal class SimpleEventBus(
                     throw ite.cause ?: ite
                 }
             }
-            { _ -> invoker }
+            InvokerFactory({ _ -> invoker }, usesReflection = true)
         } else {
-            { inst ->
+            InvokerFactory({ inst ->
                 { e ->
                     try {
                         method.invoke(inst, e)
@@ -716,7 +743,7 @@ internal class SimpleEventBus(
                         throw ite.cause ?: ite
                     }
                 }
-            }
+            }, usesReflection = true)
         }
     }
 
