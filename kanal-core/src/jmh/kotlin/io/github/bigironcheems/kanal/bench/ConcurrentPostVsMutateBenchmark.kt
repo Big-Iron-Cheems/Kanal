@@ -16,9 +16,10 @@ import java.util.concurrent.locks.LockSupport
  * One JMH group with 3 poster threads and 1 mutator thread against a shared bus. The mutator behaviour is the
  * [mutator] parameter:
  * - `NONE`: the mutator thread only parks. Control: same thread count, no mutation.
- * - `RARE_DISJOINT` / `RARE_SAME`: one subscribe+unsubscribe, then park for about 1 ms, so at most about 1000 pairs
- *   per second. Far above realistic rates (plugin loads, GUI toggles), so a negligible effect here means a
- *   negligible effect in practice.
+ * - `RARE_DISJOINT` / `RARE_SAME`: one subscribe+unsubscribe, then park for [parkMicros]. The default of 1 ms gives at
+ *   most about 1000 pairs per second; sweep it with `-p parkMicros=1000,10000,100000` to see how the effect scales.
+ *   Far above realistic rates (plugin loads, GUI toggles), so a negligible effect here means a negligible effect in
+ *   practice.
  * - `SATURATED_DISJOINT` / `SATURATED_SAME`: mutate back to back. A stress test, not a workload.
  *
  * `DISJOINT` mutates [TypeB] while posters post [TypeA]; the posted type's cached dispatch list is not evicted.
@@ -47,6 +48,10 @@ open class ConcurrentPostVsMutateBenchmark {
 
     @Param("NONE", "RARE_DISJOINT", "RARE_SAME", "SATURATED_DISJOINT", "SATURATED_SAME")
     var mutator: Mutator = Mutator.NONE
+
+    /** Pause after each `NONE` / `RARE_*` step, in microseconds. 1000 is about 900 mutations per second. */
+    @Param("1000")
+    var parkMicros: Long = 1000
 
     private lateinit var bus: EventBus
     private val postedEvent = TypeA()
@@ -92,15 +97,9 @@ open class ConcurrentPostVsMutateBenchmark {
     @GroupThreads(1)
     fun mutateThroughput(bh: Blackhole) {
         when (mutator) {
-            Mutator.NONE -> LockSupport.parkNanos(PARK_NANOS)
-            Mutator.RARE_DISJOINT -> {
-                mutateDisjoint(); LockSupport.parkNanos(PARK_NANOS)
-            }
-
-            Mutator.RARE_SAME -> {
-                mutateSame(); LockSupport.parkNanos(PARK_NANOS)
-            }
-
+            Mutator.NONE -> LockSupport.parkNanos(parkMicros * 1000)
+            Mutator.RARE_DISJOINT -> { mutateDisjoint(); LockSupport.parkNanos(parkMicros * 1000) }
+            Mutator.RARE_SAME -> { mutateSame(); LockSupport.parkNanos(parkMicros * 1000) }
             Mutator.SATURATED_DISJOINT -> mutateDisjoint()
             Mutator.SATURATED_SAME -> mutateSame()
         }
@@ -141,9 +140,5 @@ open class ConcurrentPostVsMutateBenchmark {
         fun on(e: TypeA) {
             sink.increment()
         }
-    }
-
-    private companion object {
-        const val PARK_NANOS = 1_000_000L
     }
 }
