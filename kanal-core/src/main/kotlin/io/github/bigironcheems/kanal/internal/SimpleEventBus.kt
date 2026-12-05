@@ -106,7 +106,7 @@ internal class SimpleEventBus(
         /**
          * Immutable "no handlers" result. Never written into [dispatchCache]; see [resolveDispatchList].
          */
-        private val EMPTY_DISPATCH = DispatchList(emptyList(), false, emptyList())
+        private val EMPTY_DISPATCH = DispatchList(emptyArray(), false, emptyList())
 
         /**
          * Memoized [computeSupertypes] per class. A class's hierarchy never changes, so this needs no
@@ -174,9 +174,13 @@ internal class SimpleEventBus(
      *
      * [hasAnyAsync] is pre-computed once at cache-build time so [post] and [postAsync]
      * can branch without scanning the list on every call.
+     *
+     * [entries] is an array, not a `List`: the stdlib returns different list classes for one and for several
+     * elements, which made the iteration call sites in [post] polymorphic across event types and prevented the JIT
+     * from inlining them. An array loop has no receiver type to profile and allocates no iterator.
      */
     private class DispatchList(
-        val entries: List<ListenerEntry>,
+        val entries: Array<ListenerEntry>,
         val hasAnyAsync: Boolean,
         /**
          * Full supertype closure of the concrete event class this list was built for.
@@ -185,7 +189,6 @@ internal class SimpleEventBus(
         val supertypesOfConcreteClass: List<Class<*>>,
     ) {
         val isEmpty: Boolean get() = entries.isEmpty()
-        operator fun iterator() = entries.iterator()
     }
 
     /**
@@ -377,7 +380,7 @@ internal class SimpleEventBus(
         } else {
             // Pure sync path, no allocations.
             val cancellable = event as? Cancellable
-            for (entry in dl) {
+            for (entry in dl.entries) {
                 if (cancellable?.isCancelled == true) break
                 invokeEntry(entry, event)
             }
@@ -401,7 +404,7 @@ internal class SimpleEventBus(
             // list has async=true: run synchronously and return an already-completed future.
             // No CompletableFuture chain is built; no allocations beyond the completed future wrapper.
             val cancellable = event as? Cancellable
-            for (entry in dl) {
+            for (entry in dl.entries) {
                 if (cancellable?.isCancelled == true) break
                 invokeEntry(entry, event)
             }
@@ -467,7 +470,7 @@ internal class SimpleEventBus(
      */
     private fun <T : Event> buildDispatchChain(
         event: T,
-        entries: List<ListenerEntry>,
+        entries: Array<ListenerEntry>,
         executor: Executor,
         guard: AsyncCancellableGuard?,
     ): CompletableFuture<*> {
@@ -557,7 +560,7 @@ internal class SimpleEventBus(
             .flatMap { listeners[it].orEmpty() }
             .plus(wildcardListeners)
             .sortedByDescending { it.priority }
-        return DispatchList(merged, merged.any { it.async }, types)
+        return DispatchList(merged.toTypedArray(), merged.any { it.async }, types)
     }
 
     /**
