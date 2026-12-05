@@ -194,12 +194,14 @@ Benchmarked with JMH on JDK 25. All coroutine benchmarks include `runBlocking` b
 
 To run benchmarks:
 
-```
+```bash
 ./gradlew :kanal-coroutines:jmh
 ./gradlew :kanal-coroutines:jmh -PjmhInclude=NextEvent
 ```
 
 Results are written to `kanal-coroutines/build/reports/jmh/results.json`.
+For pinned runs, profiles and validity checks, see "Running benchmarks" in the [
+`kanal-core` README](../kanal-core/README.md#running-benchmarks); pin coroutine benchmarks to 4 CPUs of one core type.
 
 ## Examples
 

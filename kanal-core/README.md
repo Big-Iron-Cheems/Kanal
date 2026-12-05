@@ -223,14 +223,40 @@ Benchmarked with JMH on JDK 25.
 | Cold subscribe (first time) | significantly higher            | `LambdaMetafactory` paid once per method   |
 | Warm re-subscribe (cached)  | two orders of magnitude cheaper | invoker factory reused                     |
 
-To run benchmarks:
+### Running benchmarks
 
 ```bash
-./gradlew :kanal-core:jmh
-./gradlew :kanal-core:jmh -PjmhInclude=PostThroughput
+./gradlew :kanal-core:jmh                                  # full suite via Gradle
+./gradlew :kanal-core:jmh -PjmhInclude=PostThroughput      # one class
 ```
 
-Results are written to `kanal-core/build/reports/jmh/results.json`.
+Results go to `kanal-core/build/reports/jmh/results.json` (`results-<filter>.json` with `-PjmhInclude`).
+
+For numbers you intend to compare or quote, run the jar directly so the process can be pinned:
+
+```bash
+./gradlew :kanal-core:jmhJar
+sudo cpupower frequency-set -g performance        # restore the previous governor afterwards
+taskset -c 0,2 java -jar kanal-core/build/libs/kanal-core-<version>-jmh.jar PostThroughput \
+    -rf json -rff post.json
+```
+
+- Pin to distinct physical cores (not SMT siblings, and not a mix of performance and efficiency cores).
+  Single-threaded benchmarks need 2 CPUs (benchmark thread plus JMH); `AsyncDispatch` needs 4.
+  `ConcurrentPostVsMutate` runs 4 threads and needs 4 CPUs of one core type.
+- Use `-prof gc` when a result might be allocation-bound.
+  A nonzero `gc.alloc.rate.norm` on a path that should not allocate is a finding.
+- Compare builds back to back on the same machine state.
+  Run-to-run drift is about 10-15%, so only ratios within one session mean anything.
+- Check the fork spread (max-min of the fork means, relative to the mean). 
+  Above 15% the entry is not reliable for small differences.
+
+**Profiles.** The annotations define the full profile (3 forks, 5 warmup and 5 measurement iterations of 1 s)
+used for release evaluation. For quick iteration on a change, override on the command line:
+
+```bash
+taskset -c 0,2 java -jar <jmh.jar> PostThroughput -f 1 -wi 3 -i 3
+```
 
 ## Examples
 
