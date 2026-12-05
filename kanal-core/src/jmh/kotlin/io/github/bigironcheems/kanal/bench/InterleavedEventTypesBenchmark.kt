@@ -8,8 +8,8 @@ import org.openjdk.jmh.infra.Blackhole
 import java.util.concurrent.TimeUnit
 
 /**
- * Warm `post` cost when consecutive posts alternate between [types] different event classes, one handler
- * per class.
+ * Warm `post` cost when consecutive posts alternate between [types] different event classes, with the
+ * handler counts given by [shape].
  *
  * The other post benchmarks send one event class, so the dispatch cache lookup, the event class
  * profile and the handler call site never change between posts. Here posts cycle through the types in
@@ -18,6 +18,11 @@ import java.util.concurrent.TimeUnit
  * - [busPost]: full bus dispatch.
  * - [interfaceLoop]: the same handler objects called through a shared interface, cycling the same way.
  *   Its call site sees the same receiver mix, so it is the floor for each row.
+ *
+ * [Shape.MIXED] gives every odd-numbered event class a second handler (another instance of the same
+ * class), so the bus carries event types with one and with two handlers, as a real bus usually does. The
+ * dispatch lists of the two kinds can be different `List` implementations, which is why this is measured
+ * separately; it has no effect when [types] is 1.
  *
  * Handler `i` is an instance of class `IH(i)` and handles only event class `IE(i)`; each increments a
  * counter on its own instance. [types] is a power of two so the rotation is a mask. The events are
@@ -36,9 +41,16 @@ open class InterleavedEventTypesBenchmark {
     @Param("1", "2", "4", "8", "16")
     var types: Int = 0
 
+    enum class Shape { ONE, MIXED }
+
+    /** `ONE`: one handler per event class. `MIXED`: odd-numbered classes have two. */
+    @Param("ONE", "MIXED")
+    var shape: Shape = Shape.ONE
+
     private lateinit var bus: EventBus
     private lateinit var events: Array<Event>
     private lateinit var sinks: Array<Sink>
+    private lateinit var extras: Array<Sink?>
     private var mask = 0
     private var cursor = 0
 
@@ -49,15 +61,21 @@ open class InterleavedEventTypesBenchmark {
         cursor = 0
         events = Array(types) { createEvent(it) }
         sinks = Array(types) { createSink(it) }
+        extras = Array(types) { if (shape == Shape.MIXED && it % 2 == 1) createSink(it) else null }
         bus = EventBus()
         for (sink in sinks) bus.subscribe(sink)
+        for (extra in extras) if (extra != null) bus.subscribe(extra)
         for (event in events) bus.post(event) // populate the dispatch cache for every type
-        check(sinks.all { it.hits() == 1L }) { "handler not registered" }
+        check(sinks.all { it.hits() == 1L } && extras.all { it == null || it.hits() == 1L }) {
+            "handler not registered"
+        }
     }
 
     @TearDown(Level.Trial)
     fun teardown() {
-        check(sinks.all { it.hits() > 1L }) { "handlers stopped receiving events" }
+        check(sinks.all { it.hits() > 1L } && extras.all { it == null || it.hits() > 1L }) {
+            "handlers stopped receiving events"
+        }
     }
 
     @Benchmark
@@ -72,6 +90,8 @@ open class InterleavedEventTypesBenchmark {
         val i = cursor
         cursor = (i + 1) and mask
         sinks[i].hit(events[i])
+        val extra = extras[i]
+        extra?.hit(events[i])
     }
 
     private fun createEvent(k: Int): Event = when (k) {
