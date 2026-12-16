@@ -5,6 +5,7 @@ import io.github.bigironcheems.kanal.EventBus
 import io.github.bigironcheems.kanal.isListening
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.conflate
 import java.util.concurrent.CopyOnWriteArrayList
@@ -18,11 +19,11 @@ import kotlin.time.Duration.Companion.seconds
 /**
  * Characterization tests for [asFlow] when the producer (`post`) outpaces the collector.
  *
- * `asFlow` is a `callbackFlow` whose handler calls `trySend`. With the default buffer
- * (`Channel.BUFFERED`, 64 slots unless overridden by a system property) a full channel makes
- * `trySend` fail, and the handler ignores the result: the event is dropped silently, newest
- * first. These tests pin that *current* behaviour so any change to the overflow policy is a
- * deliberate, visible decision. They do not assert that the behaviour is desirable.
+ * `asFlow` is a `callbackFlow` whose handler calls `trySend` and ignores the result, so a full
+ * channel drops the new event silently. These tests pin that documented behaviour so any change to
+ * the overflow policy is a deliberate, visible decision. They do not assert that the behaviour is
+ * desirable, and they do not depend on the default buffer capacity: they only rely on the burst
+ * being far larger than any default buffer.
  */
 class EventBusFlowBackpressureTest {
 
@@ -40,9 +41,9 @@ class EventBusFlowBackpressureTest {
      * burst, then releases the gate and waits for the collector to go quiet.
      */
     private suspend fun CoroutineScope.collectUnderBurst(
-        shape: (kotlinx.coroutines.flow.Flow<Tick>) -> kotlinx.coroutines.flow.Flow<Tick>,
+        bus: EventBus = EventBus(),
+        shape: (Flow<Tick>) -> Flow<Tick>,
     ): List<Int> {
-        val bus = EventBus()
         val received = CopyOnWriteArrayList<Int>()
         val gate = CompletableDeferred<Unit>()
         val job = launch(Dispatchers.Unconfined) {
@@ -74,6 +75,25 @@ class EventBusFlowBackpressureTest {
         assertTrue(got.size < POSTED, "expected drops, but all $POSTED events arrived")
         assertTrue(got.isNotEmpty(), "collector received nothing")
         // Drop-newest: what survives is exactly the oldest prefix, in order.
+        assertEquals(got.indices.toList(), got)
+    }
+
+    @Test
+    fun `overflow is not reported to the bus exception handler`() = test {
+        val errors = CopyOnWriteArrayList<Throwable>()
+
+        val got = collectUnderBurst(EventBus { errors += it }) { it }
+
+        assertTrue(got.size < POSTED, "expected drops, but all $POSTED events arrived")
+        assertTrue(errors.isEmpty(), "dropped events must not reach the exception handler: $errors")
+    }
+
+    @Test
+    fun `a bounded buffer smaller than the burst still drops events and keeps the oldest in order`() = test {
+        val got = collectUnderBurst { it.buffer(8) }
+
+        assertTrue(got.size < POSTED, "a bounded buffer must not be treated as lossless")
+        assertTrue(got.isNotEmpty(), "collector received nothing")
         assertEquals(got.indices.toList(), got)
     }
 
